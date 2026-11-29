@@ -1,0 +1,1028 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>同学大作战 · 射击游戏</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#05070f;}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  #game{display:block;width:100vw;height:100vh;cursor:none;touch-action:none;}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function(){
+'use strict';
+
+/* ============================================================
+   配置区：如果你的图片不叫 1.jpg / 2.jpg ... 请改这里
+   ============================================================ */
+const IMG_DIR   = 'picture/';   // 图片所在文件夹
+const IMG_COUNT = 13;           // 同学照片数量
+
+/* 如果你的文件名是随机的（比如 张三.jpg），
+   把下面这行的注释去掉，并填上真实的文件名：       */
+// const IMG_FILES = ['张三.jpg','李四.jpg','王五.png', /* ... 一共13个 ... */];
+
+/* ============================================================ */
+
+const canvas = document.getElementById('game');
+const ctx    = canvas.getContext('2d');
+
+let W = 0, H = 0, DPR = 1;
+let G = null;
+
+const rand  = (a,b)=> a + Math.random()*(b-a);
+const clamp = (v,a,b)=> v<a?a:(v>b?b:v);
+
+function roundRect(x,y,w,h,r){
+  r = Math.min(r, w/2, h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+
+/* ==================== 音效 ==================== */
+let actx = null, muted = false;
+function ensureAudio(){
+  if(!actx){
+    try{ actx = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){}
+  }
+  if(actx && actx.state === 'suspended') actx.resume();
+}
+function tone(freq, dur, type, vol, slideTo){
+  if(!actx || muted) return;
+  const t = actx.currentTime;
+  const o = actx.createOscillator();
+  const g = actx.createGain();
+  o.type = type || 'square';
+  o.frequency.setValueAtTime(freq, t);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo), t+dur);
+  g.gain.setValueAtTime(vol || 0.05, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+  o.connect(g); g.connect(actx.destination);
+  o.start(t); o.stop(t+dur+0.03);
+}
+function noiseBurst(dur, vol, filterFreq){
+  if(!actx || muted) return;
+  const t = actx.currentTime;
+  const len = Math.floor(actx.sampleRate * dur);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for(let i=0;i<len;i++) d[i] = (Math.random()*2-1) * (1 - i/len);
+  const src = actx.createBufferSource();
+  src.buffer = buf;
+  const f = actx.createBiquadFilter();
+  f.type = 'lowpass'; f.frequency.value = filterFreq || 1200;
+  const g = actx.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+  src.connect(f); f.connect(g); g.connect(actx.destination);
+  src.start(t);
+}
+const SFX = {
+  shoot:  ()=> tone(900, 0.055, 'square', 0.025, 320),
+  hit:    ()=> tone(520, 0.05, 'square', 0.03, 260),
+  kill:   ()=>{ noiseBurst(0.25, 0.13, 900); tone(220,0.18,'sine',0.05,70); },
+  eshoot: ()=> tone(400, 0.09, 'sine', 0.028, 190),
+  hurt:   ()=>{ tone(150,0.28,'sawtooth',0.07,55); noiseBurst(0.2,0.1,700); },
+  over:   ()=>{ noiseBurst(0.9,0.28,500); tone(180,0.8,'sawtooth',0.08,40); },
+  levelup:()=>{ tone(660,0.1,'square',0.05,880); setTimeout(()=>tone(880,0.12,'square',0.05,1100),90); }
+};
+
+/* ==================== 图片加载 ==================== */
+function makeFallback(n){
+  const c = document.createElement('canvas');
+  c.width = c.height = 160;
+  const x = c.getContext('2d');
+  const hue = (n * 47) % 360;
+  const g = x.createRadialGradient(80,60,10,80,80,90);
+  g.addColorStop(0, 'hsl('+hue+',75%,66%)');
+  g.addColorStop(1, 'hsl('+hue+',75%,34%)');
+  x.fillStyle = g; x.fillRect(0,0,160,160);
+  x.fillStyle = 'rgba(255,255,255,0.9)';
+  x.font = 'bold 82px sans-serif';
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(String(n), 80, 86);
+  return c;
+}
+
+function loadOne(n){
+  const names = [];
+  if(typeof IMG_FILES !== 'undefined' && IMG_FILES && IMG_FILES[n-1]) names.push(IMG_FILES[n-1]);
+  names.push(String(n));
+  names.push(String(n).padStart(2,'0'));
+
+  const exts = ['jpg','jpeg','png','webp','JPG','PNG','JPEG'];
+  const urls = [];
+  for(const nm of names){
+    if(nm.indexOf('.') > -1){ urls.push(IMG_DIR + nm); }   // 已带扩展名
+    else { for(const e of exts) urls.push(IMG_DIR + nm + '.' + e); }
+  }
+
+  return new Promise(resolve=>{
+    let i = 0;
+    function next(){
+      if(i >= urls.length) return resolve(null);
+      const img = new Image();
+      img.onload  = ()=> resolve(img);
+      img.onerror = ()=>{ i++; next(); };
+      img.src = urls[i];
+    }
+    next();
+  });
+}
+
+async function loadAll(){
+  const results = new Array(IMG_COUNT).fill(null);
+  const tasks = [];
+  for(let i=0;i<IMG_COUNT;i++){
+    tasks.push(loadOne(i+1).then(img=>{
+      results[i] = img;
+      if(G) G.loadedCount = results.filter(Boolean).length;
+    }));
+  }
+  await Promise.all(tasks);
+  return results;
+}
+
+/* ==================== 状态 ==================== */
+function newState(){
+  return {
+    state:'loading',
+    time:0, score:0, kills:0,
+    best: parseInt(localStorage.getItem('txdz_best')||'0',10),
+    combo:0, comboTimer:0,
+    player:null,
+    enemies:[], bullets:[], ebullets:[], particles:[], texts:[],
+    spawnTimer:1.5, shake:0, overTimer:0,
+    mouse:{x:W/2, y:H/2, down:false},
+    keys:{},
+    stars:[],
+    allImgs:[], enemyImgs:[], playerImg:null,
+    loadedCount:0,
+    frame:0
+  };
+}
+
+function initStars(){
+  G.stars = [];
+  const n = Math.floor((W*H)/14000);
+  for(let i=0;i<n;i++){
+    G.stars.push({
+      x: rand(0,W), y: rand(0,H),
+      r: rand(0.6,1.9), sp: rand(4,26), ph: rand(0,6.283)
+    });
+  }
+}
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width  = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  if(G){
+    initStars();
+    if(G.player){ G.player.y = H - 70; G.player.x = clamp(G.player.x, 50, W-50); }
+  }
+}
+window.addEventListener('resize', resize);
+
+/* ==================== 游戏逻辑 ==================== */
+function resetGame(){
+  G.state      = 'playing';
+  G.time       = 0;
+  G.score      = 0;
+  G.kills      = 0;
+  G.combo      = 0;
+  G.comboTimer = 0;
+  G.enemies    = [];
+  G.bullets    = [];
+  G.ebullets   = [];
+  G.particles  = [];
+  G.texts      = [];
+  G.spawnTimer = 1.2;
+  G.shake      = 0;
+  G.overTimer  = 0;
+  G.player = {
+    x: W/2, y: H-70, r: 30,
+    hp: 100, maxHp: 100,
+    angle: -Math.PI/2,
+    fireCd: 0.4,
+    invuln: 0.6,
+    img: G.playerImg
+  };
+}
+
+function spawnEnemy(){
+  const pool = G.enemyImgs.length ? G.enemyImgs : G.allImgs;
+  const img  = pool[(Math.random()*pool.length)|0];
+  const diff = 1 + G.time/50;
+  const roll = Math.random();
+
+  let type, hp, r, vy;
+  if(roll < 0.58){        type='runner';  hp=1; r=26; vy = rand(70,120); }
+  else if(roll < 0.90){   type='shooter'; hp=2; r=28; vy = rand(55, 85); }
+  else {                  type='tank';    hp=5; r=44; vy = rand(38, 58); }
+
+  vy *= (0.85 + diff*0.25);
+
+  G.enemies.push({
+    img, type, hp, maxHp:hp, r,
+    x: rand(r+20, W-r-20),
+    y: -r - 30,
+    vx: (Math.random()<0.5?-1:1) * rand(18, 60),
+    vy: vy,
+    targetY: rand(90, H*0.45),
+    shootCd: rand(1.0, 2.4),
+    bob: rand(0, 6.283),
+    flash: 0,
+    dead: false
+  });
+}
+
+function fireBullet(){
+  const p = G.player;
+  const a = p.angle + rand(-0.018, 0.018);
+  const mx = p.x + Math.cos(a) * (p.r + 14);
+  const my = p.y + Math.sin(a) * (p.r + 14);
+  G.bullets.push({
+    x:mx, y:my,
+    vx: Math.cos(a)*1150, vy: Math.sin(a)*1150,
+    r: 4.5, life: 2
+  });
+  // 枪口火花
+  for(let i=0;i<5;i++){
+    const ang = a + rand(-0.6,0.6);
+    G.particles.push({
+      x:mx, y:my,
+      vx: Math.cos(ang)*rand(80,260),
+      vy: Math.sin(ang)*rand(80,260),
+      r: rand(1.5,3.5), life:0.18, maxLife:0.18,
+      color:'#ffe08a', grav:0
+    });
+  }
+  G.shake = Math.max(G.shake, 2.2);
+  SFX.shoot();
+}
+
+function enemyShoot(e){
+  const a = Math.atan2(G.player.y - e.y, G.player.x - e.x);
+  const sp = 250 + Math.min(200, G.time*2.2);
+  G.ebullets.push({
+    x: e.x, y: e.y,
+    vx: Math.cos(a)*sp, vy: Math.sin(a)*sp,
+    r: 7, life: 6
+  });
+  SFX.eshoot();
+}
+
+function addParticles(x, y, n, color, speed, grav){
+  for(let i=0;i<n;i++){
+    const a = rand(0, 6.283);
+    const s = speed * rand(0.25, 1.15);
+    G.particles.push({
+      x, y,
+      vx: Math.cos(a)*s, vy: Math.sin(a)*s,
+      r: rand(1.8, 4.5),
+      life: rand(0.35, 0.85),
+      maxLife: 0.85,
+      color, grav: grav === undefined ? 420 : grav
+    });
+  }
+}
+
+function addText(x, y, text, color){
+  G.texts.push({x, y, text, color, life: 1.0, maxLife: 1.0});
+}
+
+function killEnemy(e){
+  e.dead = true;
+  G.kills++;
+  G.combo++;
+  G.comboTimer = 2.2;
+
+  const base = e.type === 'tank' ? 150 : (e.type === 'shooter' ? 70 : 35);
+  const mult = 1 + Math.min(G.combo-1, 15) * 0.15;
+  const pts  = Math.round(base * mult);
+  G.score += pts;
+
+  addParticles(e.x, e.y, e.type==='tank'?34:20, e.type==='tank'?'#ff8f8f':'#ffd166', 340);
+  addParticles(e.x, e.y, 10, '#ffffff', 200);
+  addText(e.x, e.y - e.r - 10, '+' + pts, G.combo > 1 ? '#ffd166' : '#a5f3fc');
+
+  G.shake = Math.max(G.shake, e.type==='tank' ? 12 : 6);
+  SFX.kill();
+}
+
+function damagePlayer(dmg){
+  const p = G.player;
+  if(p.invuln > 0) return;
+  p.hp -= dmg;
+  p.invuln = 0.85;
+  G.shake = Math.max(G.shake, 14);
+  G.combo = 0; G.comboTimer = 0;
+  SFX.hurt();
+  addParticles(p.x, p.y, 16, '#ff5c7a', 260);
+  if(p.hp <= 0){
+    p.hp = 0;
+    G.state = 'gameover';
+    G.overTimer = 0.9;
+    G.best = Math.max(G.best, G.score);
+    localStorage.setItem('txdz_best', String(G.best));
+    addParticles(p.x, p.y, 60, '#ff6b6b', 480);
+    addParticles(p.x, p.y, 30, '#ffffff', 320);
+    G.shake = 26;
+    SFX.over();
+  }
+}
+
+/* ---------------- 更新 ---------------- */
+function updateGame(dt){
+  const p = G.player;
+  G.time += dt;
+
+  // 移动
+  let mv = 0;
+  if(G.keys['a'] || G.keys['arrowleft'])  mv -= 1;
+  if(G.keys['d'] || G.keys['arrowright']) mv += 1;
+  p.x = clamp(p.x + mv * 360 * dt, p.r + 8, W - p.r - 8);
+  p.y = H - 70;
+
+  // 瞄准
+  p.angle = Math.atan2(G.mouse.y - p.y, G.mouse.x - p.x);
+
+  // 开火
+  p.fireCd -= dt;
+  if(G.mouse.down && p.fireCd <= 0){
+    fireBullet();
+    p.fireCd = 0.115;
+  }
+  if(p.invuln > 0) p.invuln -= dt;
+
+  // 连击衰减
+  if(G.comboTimer > 0){
+    G.comboTimer -= dt;
+    if(G.comboTimer <= 0) G.combo = 0;
+  }
+
+  // 生成敌人
+  G.spawnTimer -= dt;
+  if(G.spawnTimer <= 0){
+    spawnEnemy();
+    const diff = 1 + G.time / 42;
+    G.spawnTimer = Math.max(0.32, 1.35 / diff) * rand(0.65, 1.35);
+  }
+
+  // 玩家子弹
+  for(const b of G.bullets){
+    if(b.dead) continue;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+    if(b.life <= 0 || b.x < -40 || b.x > W+40 || b.y < -40 || b.y > H+40){
+      b.dead = true; continue;
+    }
+    for(const e of G.enemies){
+      if(e.dead) continue;
+      const dx = e.x - b.x, dy = e.y - b.y;
+      const rr = e.r + b.r;
+      if(dx*dx + dy*dy < rr*rr){
+        b.dead = true;
+        e.hp -= 1;
+        e.flash = 1;
+        addParticles(b.x, b.y, 6, '#ffffff', 180, 100);
+        if(e.hp <= 0) killEnemy(e);
+        else SFX.hit();
+        break;
+      }
+    }
+  }
+  G.bullets = G.bullets.filter(b => !b.dead);
+
+  // 敌人
+  for(const e of G.enemies){
+    if(e.dead) continue;
+    e.bob += dt * 3.2;
+    if(e.flash > 0) e.flash = Math.max(0, e.flash - dt*5);
+
+    if(e.type === 'shooter'){
+      if(e.y < e.targetY){
+        e.y += e.vy * dt;
+      } else {
+        e.x += e.vx * dt;
+        if(e.x < e.r + 12 || e.x > W - e.r - 12) e.vx *= -1;
+        e.shootCd -= dt;
+        if(e.shootCd <= 0){
+          e.shootCd = Math.max(1.0, 2.6 - G.time*0.018) + rand(0, 0.9);
+          enemyShoot(e);
+        }
+      }
+    } else {
+      e.y += e.vy * dt;
+      e.x += e.vx * dt;
+      if(e.x < e.r + 12 || e.x > W - e.r - 12) e.vx *= -1;
+    }
+
+    // 撞到玩家
+    const dx = e.x - p.x, dy = e.y - p.y;
+    const rr = e.r + p.r - 6;
+    if(dx*dx + dy*dy < rr*rr){
+      e.dead = true;
+      addParticles(e.x, e.y, 22, '#ff8f8f', 320);
+      damagePlayer(14);
+      continue;
+    }
+
+    // 冲过底线
+    if(e.y > H - 55){
+      e.dead = true;
+      addParticles(e.x, H-70, 18, '#ff8f8f', 300);
+      damagePlayer(10);
+    }
+  }
+  G.enemies = G.enemies.filter(e => !e.dead);
+
+  // 敌方子弹
+  for(const b of G.ebullets){
+    if(b.dead) continue;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+    if(b.life <= 0 || b.x < -50 || b.x > W+50 || b.y < -50 || b.y > H+50){
+      b.dead = true; continue;
+    }
+    const dx = b.x - p.x, dy = b.y - p.y;
+    const rr = b.r + p.r - 8;
+    if(dx*dx + dy*dy < rr*rr){
+      b.dead = true;
+      addParticles(b.x, b.y, 10, '#ff5c7a', 220);
+      damagePlayer(9);
+    }
+  }
+  G.ebullets = G.ebullets.filter(b => !b.dead);
+}
+
+function updateParticles(dt){
+  for(const pt of G.particles){
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vx *= (1 - 2.2*dt);
+    pt.vy += pt.grav * dt;
+    pt.life -= dt;
+  }
+  G.particles = G.particles.filter(pt => pt.life > 0);
+}
+
+function updateTexts(dt){
+  for(const t of G.texts){
+    t.y -= 55 * dt;
+    t.life -= dt;
+  }
+  G.texts = G.texts.filter(t => t.life > 0);
+}
+
+function update(dt){
+  G.frame++;
+  if(G.state === 'playing') updateGame(dt);
+  updateParticles(dt);
+  updateTexts(dt);
+  if(G.shake > 0) G.shake = Math.max(0, G.shake - dt * 55);
+  if(G.overTimer > 0) G.overTimer -= dt;
+}
+
+/* ---------------- 绘制 ---------------- */
+function drawBackground(){
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0,   '#070b1c');
+  g.addColorStop(0.55,'#0e0a24');
+  g.addColorStop(1,   '#1c0f30');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  const t = G.frame / 60;
+  for(const s of G.stars){
+    s.y += s.sp * 0.016;
+    if(s.y > H + 4){ s.y = -4; s.x = rand(0, W); }
+    const a = 0.25 + 0.55 * Math.abs(Math.sin(t*1.4 + s.ph));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#c7d2fe';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, 6.283);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // 底部危险线
+  const lg = ctx.createLinearGradient(0, H-90, 0, H);
+  lg.addColorStop(0, 'rgba(255,60,90,0)');
+  lg.addColorStop(1, 'rgba(255,60,90,0.16)');
+  ctx.fillStyle = lg;
+  ctx.fillRect(0, H-90, W, 90);
+
+  ctx.strokeStyle = 'rgba(255,80,110,0.35)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([14, 12]);
+  ctx.beginPath();
+  ctx.moveTo(0, H-52);
+  ctx.lineTo(W, H-52);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawFace(img, x, y, r, opt){
+  opt = opt || {};
+  const ring = opt.ring || '#ffffff';
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // 外圈光晕
+  ctx.beginPath();
+  ctx.arc(0, 0, r + 3, 0, 6.283);
+  ctx.shadowColor = ring;
+  ctx.shadowBlur  = 16;
+  ctx.strokeStyle = ring;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // 圆形裁剪
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, 6.283);
+  ctx.clip();
+
+  ctx.fillStyle = '#1b2036';
+  ctx.fillRect(-r, -r, r*2, r*2);
+
+  if(img && img.width){
+    const s = Math.max((r*2)/img.width, (r*2)/img.height);
+    ctx.drawImage(img, -img.width*s/2, -img.height*s/2, img.width*s, img.height*s);
+  }
+
+  if(opt.flash && opt.flash > 0){
+    ctx.globalAlpha = Math.min(0.85, opt.flash);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-r, -r, r*2, r*2);
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawEnemies(){
+  for(const e of G.enemies){
+    if(e.dead) continue;
+    const yy = e.y + Math.sin(e.bob) * 4;
+
+    // 射手瞄准预警
+    if(e.type === 'shooter' && e.y >= e.targetY && e.shootCd < 0.55){
+      const a = Math.atan2(G.player.y - yy, G.player.x - e.x);
+      ctx.save();
+      ctx.globalAlpha = 0.18 + 0.22 * Math.abs(Math.sin(G.time*22));
+      ctx.strokeStyle = '#ff4d4d';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([9, 9]);
+      ctx.beginPath();
+      ctx.moveTo(e.x, yy);
+      ctx.lineTo(e.x + Math.cos(a)*1400, yy + Math.sin(a)*1400);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    drawFace(e.img, e.x, yy, e.r, {
+      ring: e.type === 'tank' ? '#ff6b6b' : (e.type === 'shooter' ? '#ffd93d' : '#60a5fa'),
+      flash: e.flash
+    });
+
+    if(e.maxHp > 1){
+      const bw = e.r * 2, bh = 5;
+      const bx = e.x - e.r, by = yy + e.r + 9;
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      roundRect(bx, by, bw, bh, 2.5); ctx.fill();
+      ctx.fillStyle = (e.hp / e.maxHp > 0.5) ? '#4ade80' : '#f87171';
+      roundRect(bx, by, bw * Math.max(0, e.hp) / e.maxHp, bh, 2.5); ctx.fill();
+    }
+  }
+}
+
+function drawBullets(){
+  for(const b of G.bullets){
+    ctx.save();
+    ctx.shadowColor = '#7dd3fc';
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, 6.283);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawEBullets(){
+  for(const b of G.ebullets){
+    ctx.save();
+    ctx.shadowColor = '#ff4d6d';
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = '#ff8fa3';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, 6.283);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r*0.42, 0, 6.283);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawPlayer(){
+  const p = G.player;
+  if(!p) return;
+
+  // 枪管
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.rotate(p.angle);
+  ctx.fillStyle = '#4b5675';
+  ctx.fillRect(6, -8, p.r + 22, 16);
+  ctx.fillStyle = '#8b96b8';
+  ctx.fillRect(6, -6, p.r + 22, 5);
+  ctx.fillStyle = '#c7d2fe';
+  ctx.fillRect(p.r + 20, -5, 14, 10);
+  ctx.restore();
+
+  // 无敌闪烁
+  let fl = 0;
+  if(p.invuln > 0) fl = 0.35 + 0.35 * Math.sin(G.time * 42);
+
+  drawFace(p.img, p.x, p.y, p.r, { ring:'#4ade80', flash: fl });
+}
+
+function drawParticles(){
+  for(const pt of G.particles){
+    const a = Math.max(0, pt.life / pt.maxLife);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = pt.color;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, pt.r * (0.4 + a*0.8), 0, 6.283);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawTexts(){
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for(const t of G.texts){
+    const a = Math.min(1, t.life / t.maxLife * 1.6);
+    ctx.globalAlpha = a;
+    ctx.font = 'bold 22px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = t.color;
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.lineWidth = 4;
+    ctx.strokeText(t.text, t.x, t.y);
+    ctx.fillText(t.text, t.x, t.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD(){
+  if(G.state === 'loading' || !G.player) return;
+
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+
+  ctx.font = 'bold 30px "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#e2e8ff';
+  ctx.fillText(String(G.score), 26, 22);
+
+  ctx.font = 'bold 14px "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#7c8bb8';
+  ctx.fillText('最高 ' + G.best, 26, 60);
+
+  // HP
+  const bw = Math.min(240, W*0.32), bh = 20;
+  const bx = W - bw - 26, by = 26;
+  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  roundRect(bx, by, bw, bh, 10); ctx.fill();
+
+  const ratio = Math.max(0, G.player.hp) / G.player.maxHp;
+  const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+  if(ratio > 0.5){ grad.addColorStop(0,'#22c55e'); grad.addColorStop(1,'#86efac'); }
+  else if(ratio > 0.25){ grad.addColorStop(0,'#eab308'); grad.addColorStop(1,'#fde047'); }
+  else { grad.addColorStop(0,'#dc2626'); grad.addColorStop(1,'#fb7185'); }
+
+  if(ratio > 0){
+    ctx.fillStyle = grad;
+    roundRect(bx, by, bw * ratio, bh, 10); ctx.fill();
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 1.5;
+  roundRect(bx, by, bw, bh, 10); ctx.stroke();
+
+  ctx.font = 'bold 13px "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#0b1020';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('HP ' + Math.ceil(G.player.hp), bx + bw/2, by + bh/2 + 1);
+
+  // 连击
+  if(G.combo > 1){
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    const hue = (G.time * 180) % 360;
+    ctx.font = 'bold ' + (26 + Math.min(24, G.combo*1.6)) + 'px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'hsl(' + hue + ', 92%, 66%)';
+    ctx.shadowColor = 'hsl(' + hue + ', 92%, 55%)';
+    ctx.shadowBlur = 20;
+    ctx.fillText('x' + G.combo + ' 连击', W/2, 24);
+    ctx.shadowBlur = 0;
+  }
+
+  // 底部提示
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.font = '13px "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = 'rgba(160,175,215,0.55)';
+  ctx.fillText('鼠标瞄准 · 按住左键射击 · A / D 移动', W/2, H - 14);
+
+  ctx.restore();
+}
+
+function drawCrosshair(){
+  if(G.state !== 'playing') return;
+  const x = G.mouse.x, y = G.mouse.y;
+  ctx.save();
+  ctx.translate(x, y);
+
+  ctx.strokeStyle = 'rgba(255,90,110,0.9)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, 13, 0, 6.283);
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-22, 0); ctx.lineTo(-7, 0);
+  ctx.moveTo(7, 0);   ctx.lineTo(22, 0);
+  ctx.moveTo(0, -22); ctx.lineTo(0, -7);
+  ctx.moveTo(0, 7);   ctx.lineTo(0, 22);
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(255,90,110,0.95)';
+  ctx.beginPath();
+  ctx.arc(0, 0, 2, 0, 6.283);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawOverlay(){
+  if(G.state === 'loading'){
+    ctx.fillStyle = 'rgba(5,7,15,0.92)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 30px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#c7d2fe';
+    ctx.fillText('正在加载同学照片...', W/2, H/2 - 40);
+    ctx.font = '18px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#7c8bb8';
+    ctx.fillText(G.loadedCount + ' / ' + IMG_COUNT, W/2, H/2 + 16);
+
+    const bw = 260, bh = 8;
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    roundRect(W/2 - bw/2, H/2 + 60, bw, bh, 4); ctx.fill();
+    ctx.fillStyle = '#60a5fa';
+    roundRect(W/2 - bw/2, H/2 + 60, bw * (G.loadedCount/IMG_COUNT), bh, 4); ctx.fill();
+    return;
+  }
+
+  if(G.state === 'menu'){
+    ctx.fillStyle = 'rgba(5,7,15,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const t = G.frame / 60;
+    const pulse = 1 + Math.sin(t*2.2) * 0.02;
+
+    ctx.save();
+    ctx.translate(W/2, H/2 - 110);
+    ctx.scale(pulse, pulse);
+    ctx.font = 'bold 58px "PingFang SC","Microsoft YaHei",sans-serif';
+    const g = ctx.createLinearGradient(-220, 0, 220, 0);
+    g.addColorStop(0, '#60a5fa');
+    g.addColorStop(0.5, '#c084fc');
+    g.addColorStop(1, '#fb7185');
+    ctx.fillStyle = g;
+    ctx.shadowColor = 'rgba(150,120,255,0.7)';
+    ctx.shadowBlur = 30;
+    ctx.fillText('同 学 大 作 战', 0, 0);
+    ctx.restore();
+
+    ctx.font = '20px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#a5b4d6';
+    ctx.fillText('全班 ' + IMG_COUNT + ' 位同学已经冲过来了，准备迎战！', W/2, H/2 - 34);
+
+    ctx.font = '17px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#8291b8';
+    ctx.fillText('🖱 鼠标瞄准 · 按住左键开火', W/2, H/2 + 30);
+    ctx.fillText('⌨ A / D 或 ← → 左右移动', W/2, H/2 + 62);
+    ctx.fillText('🎯 连续击杀有连击加分', W/2, H/2 + 94);
+
+    const a = 0.55 + 0.45 * Math.sin(t * 4);
+    ctx.globalAlpha = a;
+    ctx.font = 'bold 26px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#4ade80';
+    ctx.fillText('点击屏幕开始', W/2, H/2 + 176);
+    ctx.globalAlpha = 1;
+    return;
+  }
+
+  if(G.state === 'gameover'){
+    ctx.fillStyle = 'rgba(20,5,15,0.78)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.font = 'bold 58px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#fb7185';
+    ctx.shadowColor = 'rgba(251,113,133,0.7)';
+    ctx.shadowBlur = 28;
+    ctx.fillText('被同学围殴了！', W/2, H/2 - 120);
+    ctx.shadowBlur = 0;
+
+    ctx.font = 'bold 26px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#e2e8ff';
+    ctx.fillText('本局得分  ' + G.score, W/2, H/2 - 30);
+
+    ctx.font = '19px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = '#a5b4d6';
+    ctx.fillText('击败同学 ' + G.kills + ' 名', W/2, H/2 + 14);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText('历史最高 ' + G.best, W/2, H/2 + 52);
+
+    if(G.overTimer <= 0){
+      const t = G.frame / 60;
+      ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 4);
+      ctx.font = 'bold 24px "PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = '#4ade80';
+      ctx.fillText('点击重新开战', W/2, H/2 + 140);
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function render(){
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  ctx.save();
+  if(G.shake > 0.3){
+    ctx.translate(rand(-G.shake, G.shake) * 0.6, rand(-G.shake, G.shake) * 0.6);
+  }
+
+  drawBackground();
+
+  if(G.state !== 'loading'){
+    drawEnemies();
+    drawEBullets();
+    drawBullets();
+    if(G.player) drawPlayer();
+    drawParticles();
+    drawTexts();
+  }
+
+  ctx.restore();
+
+  drawHUD();
+  drawCrosshair();
+  drawOverlay();
+}
+
+/* ==================== 输入 ==================== */
+function getPos(e){
+  const r = canvas.getBoundingClientRect();
+  const t = (e.touches && e.touches[0]) ? e.touches[0] : e;
+  return { x: t.clientX - r.left, y: t.clientY - r.top };
+}
+
+canvas.addEventListener('mousemove', e=>{
+  if(!G) return;
+  const p = getPos(e);
+  G.mouse.x = p.x; G.mouse.y = p.y;
+});
+
+canvas.addEventListener('mousedown', e=>{
+  e.preventDefault();
+  ensureAudio();
+  if(!G) return;
+  const p = getPos(e);
+  G.mouse.x = p.x; G.mouse.y = p.y;
+  G.mouse.down = true;
+
+  if(G.state === 'menu'){
+    resetGame();
+  } else if(G.state === 'gameover' && G.overTimer <= 0){
+    resetGame();
+  }
+});
+
+window.addEventListener('mouseup', ()=>{
+  if(G) G.mouse.down = false;
+});
+
+window.addEventListener('blur', ()=>{
+  if(G) G.mouse.down = false;
+});
+
+// 触摸
+canvas.addEventListener('touchstart', e=>{
+  e.preventDefault();
+  ensureAudio();
+  if(!G) return;
+  const p = getPos(e);
+  G.mouse.x = p.x; G.mouse.y = p.y;
+  G.mouse.down = true;
+  if(G.state === 'menu') resetGame();
+  else if(G.state === 'gameover' && G.overTimer <= 0) resetGame();
+}, {passive:false});
+
+canvas.addEventListener('touchmove', e=>{
+  e.preventDefault();
+  if(!G) return;
+  const p = getPos(e);
+  G.mouse.x = p.x; G.mouse.y = p.y;
+}, {passive:false});
+
+canvas.addEventListener('touchend', e=>{
+  e.preventDefault();
+  if(G) G.mouse.down = false;
+}, {passive:false});
+
+window.addEventListener('keydown', e=>{
+  if(!G) return;
+  G.keys[e.key.toLowerCase()] = true;
+  if(e.key === ' ' || e.key.startsWith('Arrow')) e.preventDefault();
+});
+window.addEventListener('keyup', e=>{
+  if(!G) return;
+  G.keys[e.key.toLowerCase()] = false;
+});
+
+/* ==================== 主循环 ==================== */
+let lastTime = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  if(G) { update(dt); render(); }
+  requestAnimationFrame(loop);
+}
+
+/* ==================== 启动 ==================== */
+async function boot(){
+  resize();
+  G = newState();
+  initStars();
+
+  const imgs = await loadAll();
+
+  // 缺失的用彩色占位头像补上
+  for(let i=0;i<IMG_COUNT;i++){
+    if(!imgs[i]) imgs[i] = makeFallback(i + 1);
+  }
+
+  G.allImgs    = imgs;
+  G.playerImg  = imgs[0];
+  G.enemyImgs  = imgs.slice(1);
+  if(G.enemyImgs.length === 0) G.enemyImgs = imgs.slice();
+
+  G.state = 'menu';
+  lastTime = performance.now();
+  requestAnimationFrame(loop);
+}
+
+boot();
+
+})();
+</script>
+</body>
+</html>
